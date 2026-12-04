@@ -1,7 +1,7 @@
 <!-- readme-sync:repo:start -->
 # laravel\-rust\-posthog
 
-Host\-agnostic PostHog integration for Laravel for Rust: server\-side capture/batch/exceptions, cached feature flags, \$device\_id linking, consent\-aware client config, and an opt\-in first\-party ingest proxy\.
+Host\-agnostic PostHog integration for Laravel for Rust: server\-side capture/batch/exceptions, cached feature flags, $device\_id linking, consent\-aware client config, and opt\-in first\-party proxy\.
 <!-- readme-sync:repo:end -->
 
 <!-- readme-sync:header:start -->
