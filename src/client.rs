@@ -19,6 +19,12 @@ static HTTP_CLIENT: LazyLock<Client> = LazyLock::new(Client::for_provider);
 
 const MAX_DEVICE_ID_LEN: usize = 128;
 
+#[derive(Debug, Clone)]
+pub(crate) struct CapturedPostHogDeviceId {
+    pub(crate) api_key: String,
+    pub(crate) device_id: String,
+}
+
 /// Host-agnostic PostHog client for server-side capture, batching, identity, exceptions, and
 /// cached feature flag evaluation.
 ///
@@ -115,9 +121,17 @@ impl PostHogClient {
         }
 
         let key = self.config.validated_api_key().ok()?;
-        let cookie_name = format!("ph_{key}_posthog");
-        let raw_cookie = request.cookie(&cookie_name)?;
-        parse_device_id_from_cookie(&raw_cookie)
+        let cookie_name = self.config.device_id_cookie_name()?;
+        if let Some(raw_cookie) = request.cookie(&cookie_name)
+            && let Some(valid) = parse_device_id_from_cookie(&raw_cookie)
+        {
+            return Some(valid);
+        }
+
+        request
+            .extension::<CapturedPostHogDeviceId>()
+            .filter(|captured| captured.api_key == key)
+            .map(|captured| captured.device_id.clone())
     }
 
     /// Captures a single server-side event (`POST /capture/`). No-ops cleanly when disabled.
@@ -288,7 +302,7 @@ impl PostHogClient {
         }
         let (host, api_key) = self.ready()?;
         let ttl = self.config.effective_flag_cache_ttl_secs();
-        let cache_key = flags_cache_key(&host, distinct_id, &groups, &person_properties);
+        let cache_key = flags_cache_key(&host, api_key, distinct_id, &groups, &person_properties);
 
         if ttl > 0
             && let Ok(Some(cached)) = cache::get::<FeatureFlagsResponse>(&cache_key).await
@@ -329,7 +343,7 @@ impl PostHogClient {
                 message: format!("Invalid PostHog /decide response: {err}"),
             })?;
 
-        if ttl > 0 {
+        if ttl > 0 && !parsed.errors_while_computing_flags {
             let _ = cache::put(&cache_key, &parsed, Duration::from_secs(ttl)).await;
         }
         Ok(parsed)
@@ -401,22 +415,15 @@ fn check_ok(response: Response) -> Result<(), PostHogError> {
 
 fn flags_cache_key(
     host: &str,
+    api_key: &str,
     distinct_id: &str,
     groups: &BTreeMap<String, String>,
     person_properties: &BTreeMap<String, Value>,
 ) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(host.as_bytes());
-    hasher.update(b"|");
-    hasher.update(distinct_id.trim().as_bytes());
-    hasher.update(b"|");
-    hasher.update(serde_json::to_string(groups).unwrap_or_default().as_bytes());
-    hasher.update(b"|");
-    hasher.update(
-        serde_json::to_string(person_properties)
-            .unwrap_or_default()
-            .as_bytes(),
-    );
+    let canonical = serde_json::to_vec(&(host, api_key, distinct_id.trim(), groups, person_properties))
+        .unwrap_or_default();
+    hasher.update(&canonical);
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(32);
     for b in &digest[..16] {

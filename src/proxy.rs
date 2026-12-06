@@ -66,6 +66,9 @@ pub async fn handle_proxy(
         target.push_str(query);
     }
 
+    let client_ip = request.ip();
+    let forwarded_ip = (!client_ip.is_unspecified()).then(|| client_ip.to_string());
+
     let is_post = request.method().as_str().eq_ignore_ascii_case("POST");
     let upstream = if is_post {
         let body = request
@@ -79,18 +82,20 @@ pub async fn handle_proxy(
             .header("content-type")
             .unwrap_or("application/json")
             .to_owned();
-        PROXY_CLIENT
-            .post(&target)
-            .timeout(config.timeout())
-            .body(body, content_type)
+        let mut req = PROXY_CLIENT.post(&target).timeout(config.timeout());
+        if let Some(ref ip) = forwarded_ip {
+            req = req.header("x-forwarded-for", ip);
+        }
+        req.body(body, content_type)
             .send()
             .await
             .map_err(|_| laravel::abort_with(502, "PostHog upstream request failed."))?
     } else {
-        PROXY_CLIENT
-            .get(&target)
-            .timeout(config.timeout())
-            .send()
+        let mut req = PROXY_CLIENT.get(&target).timeout(config.timeout());
+        if let Some(ref ip) = forwarded_ip {
+            req = req.header("x-forwarded-for", ip);
+        }
+        req.send()
             .await
             .map_err(|_| laravel::abort_with(502, "PostHog upstream request failed."))?
     };

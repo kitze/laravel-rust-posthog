@@ -245,6 +245,15 @@ impl PostHogConfig {
     pub fn effective_flag_cache_ttl_secs(&self) -> u64 {
         self.flag_cache_ttl_secs.min(MAX_FLAG_CACHE_TTL_SECS)
     }
+
+    /// Returns the browser cookie name written by `posthog-js` (`ph_<api_key>_posthog`) when a
+    /// valid project API key is configured.
+    #[must_use]
+    pub fn device_id_cookie_name(&self) -> Option<String> {
+        self.validated_api_key()
+            .ok()
+            .map(|key| format!("ph_{key}_posthog"))
+    }
 }
 
 fn is_loopback(url: &Url) -> bool {

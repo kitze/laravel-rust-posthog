@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
+use laravel::http::{Request, Response};
 use laravel::http::client;
+use laravel::prelude::Inject;
 use laravel::testing::prelude::*;
 use laravel_rust_posthog::{
     CaptureEvent, PostHogClient, PostHogConfig, PostHogServiceProvider,
@@ -177,6 +179,123 @@ async fn capture_batch_exceptions_cached_flags_consent_and_safe_proxy_work(
     let first_body: Value = serde_json::from_slice(http.recorded()[0].0.body()).expect("json");
     assert_eq!(first_body["properties"]["$device_id"], "dev-browser-99");
     assert_eq!(first_body["properties"]["app"], "flavors.design");
+
+    Ok(())
+}
+
+fn create_web_and_proxy_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(PostHogServiceProvider);
+        })
+        .with_middleware(|middleware, _| {
+            middleware.trust_proxies(["*"]);
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get(
+                    "/web-device-id",
+                    async |ph: Inject<PostHogClient>, request: Request| -> Response {
+                        let id = ph.extract_device_id(&request).unwrap_or_default();
+                        Response::new(id)
+                    },
+                );
+            });
+        })
+        .with_envs([
+            ("APP_KEY", "base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="),
+            ("CACHE_STORE", "memory"),
+            ("POSTHOG_ENABLED", "true"),
+            ("POSTHOG_API_KEY", "phc_test_kitze_key"),
+            ("POSTHOG_HOST", "https://posthog.server.kitze.io"),
+            ("POSTHOG_PROXY_ENABLED", "true"),
+            ("POSTHOG_PROXY_PATH", "/ingest"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = create_web_and_proxy_app)]
+async fn web_cookie_extraction_flag_cache_isolation_errors_and_proxy_ip_work(
+    app: Application,
+) -> laravel::Result<()> {
+    let http = client::fake()
+        .with(
+            "https://posthog.server.kitze.io/decide/?v=3",
+            client::sequence()
+                .push(client::response().status(200).json(json!({
+                    "featureFlags": { "flag_a": true },
+                    "errorsWhileComputingFlags": false
+                })))
+                .push(client::response().status(200).json(json!({
+                    "featureFlags": { "flag_a": false },
+                    "errorsWhileComputingFlags": false
+                })))
+                .push(client::response().status(200).json(json!({
+                    "featureFlags": {},
+                    "errorsWhileComputingFlags": true
+                })))
+                .push(client::response().status(200).json(json!({
+                    "featureFlags": { "recovered": true },
+                    "errorsWhileComputingFlags": false
+                }))),
+        )
+        .with(
+            "https://posthog.server.kitze.io/capture/",
+            client::response().status(200).json(json!({ "status": 1 })),
+        );
+
+    // 1. Plaintext posthog-js cookie survives EncryptCookies on `web` routes!
+    let encoded_cookie =
+        "%7B%22distinct_id%22%3A%22anon_1%22%2C%22%24device_id%22%3A%22dev-web-cookie-77%22%7D";
+    let resp = app
+        .get("/web-device-id")
+        .header(
+            "cookie",
+            format!("ph_phc_test_kitze_key_posthog={encoded_cookie}"),
+        )
+        .await;
+    resp.assert_ok();
+    assert_eq!(resp.text(), "dev-web-cookie-77");
+
+    // 2. Flag cache keys are scoped by project api_key (no cross-project cache bleed).
+    let client_a = PostHogClient::new(PostHogConfig::new(
+        "phc_project_a",
+        "https://posthog.server.kitze.io",
+    ));
+    let client_b = PostHogClient::new(PostHogConfig::new(
+        "phc_project_b",
+        "https://posthog.server.kitze.io",
+    ));
+    assert!(client_a.is_feature_enabled("flag_a", "user_same").await?);
+    assert!(!client_b.is_feature_enabled("flag_a", "user_same").await?);
+
+    // 3. Responses with `errorsWhileComputingFlags: true` are NOT cached.
+    let errored = client_a
+        .evaluate_flags("user_transient", BTreeMap::new(), BTreeMap::new())
+        .await?;
+    assert!(errored.errors_while_computing_flags);
+    assert!(!errored.is_enabled("recovered"));
+
+    let recovered = client_a
+        .evaluate_flags("user_transient", BTreeMap::new(), BTreeMap::new())
+        .await?;
+    assert!(!recovered.errors_while_computing_flags);
+    assert!(recovered.is_enabled("recovered"));
+
+    // 4. Reverse proxy forwards trusted client IP as `x-forwarded-for`.
+    app.post("/ingest/capture/")
+        .header("x-forwarded-for", "203.0.113.42")
+        .header("content-type", "application/json")
+        .body(r#"{"event":"$pageview"}"#)
+        .await
+        .assert_ok();
+    let proxied = http
+        .recorded()
+        .into_iter()
+        .last()
+        .expect("proxied capture call");
+    assert_eq!(proxied.0.header("x-forwarded-for"), Some("203.0.113.42"));
 
     Ok(())
 }

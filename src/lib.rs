@@ -10,10 +10,12 @@ pub mod config;
 pub mod proxy;
 pub mod types;
 
+use crate::client::CapturedPostHogDeviceId;
 use laravel::config::{Config, Env};
 use laravel::container::Registrar;
 use laravel::foundation::ServiceProvider;
 use laravel::http::middleware::PreventRequestForgery;
+use laravel::http::{Middleware, Next, Request, Response};
 
 pub use crate::client::{PostHogClient, parse_device_id_from_cookie};
 pub use crate::config::{
@@ -22,6 +24,26 @@ pub use crate::config::{
 pub use crate::types::{
     CaptureEvent, FeatureFlagsResponse, MAX_BATCH_EVENTS, PostHogClientConfig, PostHogError,
 };
+
+#[derive(Debug, Clone)]
+struct CapturePostHogDeviceId {
+    api_key: String,
+    cookie_name: String,
+}
+
+impl Middleware for CapturePostHogDeviceId {
+    async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
+        if let Some(raw_cookie) = request.cookie(&self.cookie_name)
+            && let Some(device_id) = parse_device_id_from_cookie(&raw_cookie)
+        {
+            request.extensions_mut().insert(CapturedPostHogDeviceId {
+                api_key: self.api_key.clone(),
+                device_id,
+            });
+        }
+        Ok(next.run(request).await)
+    }
+}
 
 /// Registers [`PostHogClient`] singleton and optional first-party reverse proxy routes.
 pub struct PostHogServiceProvider;
@@ -37,6 +59,20 @@ impl ServiceProvider for PostHogServiceProvider {
             let config = app.config().section::<PostHogConfig>().clone();
             Ok(PostHogClient::new(config))
         });
+
+        // Capture `posthog-js`'s plaintext browser cookie before `EncryptCookies` drops
+        // non-Laravel cookies on `web` routes, without clobbering any app `EncryptCookies` config.
+        if let Ok(api_key) = cfg.validated_api_key()
+            && let Some(cookie_name) = cfg.device_id_cookie_name()
+        {
+            let middleware = CapturePostHogDeviceId {
+                api_key: api_key.to_owned(),
+                cookie_name,
+            };
+            app.middleware().web(move |web| {
+                web.prepend(middleware);
+            });
+        }
 
         let prefix = cfg
             .normalized_proxy_path()
