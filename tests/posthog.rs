@@ -283,19 +283,65 @@ async fn web_cookie_extraction_flag_cache_isolation_errors_and_proxy_ip_work(
     assert!(!recovered.errors_while_computing_flags);
     assert!(recovered.is_enabled("recovered"));
 
-    // 4. Reverse proxy forwards trusted client IP as `x-forwarded-for`.
+    // 4. Reverse proxy forwards trusted client IP (preferring CF-Connecting-IP), User-Agent,
+    //    Accept-Language, and Content-Encoding while dropping explicit bot UAs before upstream!
+    let count_before_human = http.recorded().len();
+    app.post("/ingest/capture/")
+        .header("cf-connecting-ip", "198.51.100.77")
+        .header("x-forwarded-for", "10.0.0.1")
+        .header("user-agent", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
+        .header("accept-language", "en-US,en;q=0.9")
+        .header("content-type", "application/json")
+        .body(r#"{"event":"$pageview"}"#)
+        .await
+        .assert_ok();
+    assert_eq!(http.recorded().len(), count_before_human + 1);
+    let proxied = http
+        .recorded()
+        .into_iter()
+        .last()
+        .expect("proxied capture call");
+    assert_eq!(proxied.0.header("x-forwarded-for"), Some("198.51.100.77"));
+    assert_eq!(proxied.0.header("x-real-ip"), Some("198.51.100.77"));
+    assert!(
+        proxied
+            .0
+            .header("user-agent")
+            .is_some_and(|ua| ua.contains("Chrome/131"))
+    );
+    assert_eq!(proxied.0.header("accept-language"), Some("en-US,en;q=0.9"));
+
+    // 5. Fallback to X-Forwarded-For when CF-Connecting-IP is absent.
     app.post("/ingest/capture/")
         .header("x-forwarded-for", "203.0.113.42")
         .header("content-type", "application/json")
         .body(r#"{"event":"$pageview"}"#)
         .await
         .assert_ok();
-    let proxied = http
+    let proxied_xff = http
         .recorded()
         .into_iter()
         .last()
-        .expect("proxied capture call");
-    assert_eq!(proxied.0.header("x-forwarded-for"), Some("203.0.113.42"));
+        .expect("proxied xff capture call");
+    assert_eq!(proxied_xff.0.header("x-forwarded-for"), Some("203.0.113.42"));
+
+    // 6. Explicit crawler / bot UAs are dropped cleanly before hitting PostHog upstream!
+    let count_before_bots = http.recorded().len();
+    for bot_ua in [
+        "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+        "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (compatible; AhrefsBot/7.0; +http://ahrefs.com/robot/)",
+        "curl/8.7.1",
+    ] {
+        app.post("/ingest/capture/")
+            .header("user-agent", bot_ua)
+            .header("content-type", "application/json")
+            .body(r#"{"event":"$pageview"}"#)
+            .await
+            .assert_ok()
+            .assert_header("x-posthog-proxy", "bot-filtered");
+    }
+    assert_eq!(http.recorded().len(), count_before_bots);
 
     Ok(())
 }
