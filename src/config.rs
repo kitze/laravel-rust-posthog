@@ -55,6 +55,18 @@ pub struct PostHogConfig {
     #[env("POSTHOG_PROXY_PATH", default = "/ingest")]
     pub proxy_path: String,
 
+    /// Trust proxy-forwarded IP headers (`CF-Connecting-IP`, `True-Client-IP`,
+    /// `X-Forwarded-For`, `X-Real-IP`) in the reverse proxy (`false` by default).
+    ///
+    /// When `false`, the proxy relies solely on Laravel's framework-resolved `request.ip()`
+    /// so untrusted clients cannot spoof GeoIP headers.
+    #[env(
+        "POSTHOG_PROXY_TRUST_FORWARDED_HEADERS",
+        "POSTHOG_TRUST_PROXY_HEADERS",
+        default = false
+    )]
+    pub proxy_trust_forwarded_headers: bool,
+
     /// Client feature toggle: PostHog autocapture (default `true`).
     #[env("POSTHOG_AUTOCAPTURE", default = true)]
     pub autocapture: bool,
@@ -110,6 +122,10 @@ impl fmt::Debug for PostHogConfig {
             .field("app_name", &self.app_name)
             .field("proxy_enabled", &self.proxy_enabled)
             .field("proxy_path", &self.proxy_path)
+            .field(
+                "proxy_trust_forwarded_headers",
+                &self.proxy_trust_forwarded_headers,
+            )
             .field("autocapture", &self.autocapture)
             .field("capture_pageview", &self.capture_pageview)
             .field("capture_pageleave", &self.capture_pageleave)
@@ -136,6 +152,7 @@ impl PostHogConfig {
             app_name: String::new(),
             proxy_enabled: false,
             proxy_path: DEFAULT_POSTHOG_PROXY_PATH.to_owned(),
+            proxy_trust_forwarded_headers: false,
             autocapture: true,
             capture_pageview: false,
             capture_pageleave: true,

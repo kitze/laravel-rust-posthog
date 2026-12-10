@@ -4,6 +4,7 @@ use laravel::http::{Request, Response};
 use laravel::http::client;
 use laravel::prelude::Inject;
 use laravel::testing::prelude::*;
+use laravel_rust_posthog::proxy::{MAX_PROXY_RESPONSE_BYTES, is_bot_user_agent};
 use laravel_rust_posthog::{
     CaptureEvent, PostHogClient, PostHogConfig, PostHogServiceProvider,
     parse_device_id_from_cookie,
@@ -48,6 +49,9 @@ fn config_redaction_url_validation_and_cookie_device_id_parsing() {
     assert!(!dbg.contains("phc_secret_proj_key"));
     assert!(!dbg.contains("phx_personal_super_secret"));
     assert!(dbg.contains("[REDACTED]"));
+    let client_dbg = format!("{:?}", PostHogClient::new(cfg.clone()));
+    assert!(!client_dbg.contains("phc_secret_proj_key"));
+    assert!(!client_dbg.contains("phx_personal_super_secret"));
 
     cfg.host = "http://posthog.evil.com".into();
     assert!(cfg.validated_host().is_err());
@@ -211,6 +215,24 @@ fn create_web_and_proxy_app() -> Application {
             ("POSTHOG_HOST", "https://posthog.server.kitze.io"),
             ("POSTHOG_PROXY_ENABLED", "true"),
             ("POSTHOG_PROXY_PATH", "/ingest"),
+            ("POSTHOG_PROXY_TRUST_FORWARDED_HEADERS", "true"),
+        ])
+        .create()
+}
+
+fn create_untrusted_proxy_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(PostHogServiceProvider);
+        })
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("POSTHOG_ENABLED", "true"),
+            ("POSTHOG_API_KEY", "phc_test_kitze_key"),
+            ("POSTHOG_HOST", "https://posthog.server.kitze.io"),
+            ("POSTHOG_PROXY_ENABLED", "true"),
+            ("POSTHOG_PROXY_PATH", "/ingest"),
         ])
         .create()
 }
@@ -311,9 +333,9 @@ async fn web_cookie_extraction_flag_cache_isolation_errors_and_proxy_ip_work(
     );
     assert_eq!(proxied.0.header("accept-language"), Some("en-US,en;q=0.9"));
 
-    // 5. Fallback to X-Forwarded-For when CF-Connecting-IP is absent.
+    // 5. Fallback to X-Forwarded-For walking right-to-left past private/loopback hops.
     app.post("/ingest/capture/")
-        .header("x-forwarded-for", "203.0.113.42")
+        .header("x-forwarded-for", "198.51.100.1, 203.0.113.42, 10.0.0.1, 127.0.0.1")
         .header("content-type", "application/json")
         .body(r#"{"event":"$pageview"}"#)
         .await
@@ -325,13 +347,86 @@ async fn web_cookie_extraction_flag_cache_isolation_errors_and_proxy_ip_work(
         .expect("proxied xff capture call");
     assert_eq!(proxied_xff.0.header("x-forwarded-for"), Some("203.0.113.42"));
 
-    // 6. Explicit crawler / bot UAs are dropped cleanly before hitting PostHog upstream!
+    // 5b. Bogon / private / loopback / link-local / CGNAT / IPv6-local IPs are never forwarded.
+    for bogon in [
+        "127.0.0.1",
+        "10.0.0.5",
+        "192.168.1.10",
+        "172.16.0.9",
+        "169.254.169.254",
+        "100.64.0.1",
+        "::1",
+        "fc00::1",
+        "fe80::1",
+        "::ffff:127.0.0.1",
+    ] {
+        app.post("/ingest/capture/")
+            .header("cf-connecting-ip", bogon)
+            .header("x-forwarded-for", bogon)
+            .header("x-real-ip", bogon)
+            .header("content-type", "application/json")
+            .body(r#"{"event":"$pageview"}"#)
+            .await
+            .assert_ok();
+        let proxied_bogon = http
+            .recorded()
+            .into_iter()
+            .last()
+            .expect("proxied bogon capture call");
+        assert_eq!(
+            proxied_bogon.0.header("x-forwarded-for"),
+            None,
+            "bogon IP {bogon} should not be forwarded"
+        );
+        assert_eq!(
+            proxied_bogon.0.header("x-real-ip"),
+            None,
+            "bogon IP {bogon} should not be forwarded as x-real-ip"
+        );
+    }
+
+    // 5c. WhatsApp in-app browser UAs are NOT falsely filtered as bots.
+    let whatsapp_ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 WhatsApp/2.24.12";
+    assert!(!is_bot_user_agent(whatsapp_ua));
+    let count_before_wa = http.recorded().len();
+    app.post("/ingest/capture/")
+        .header("user-agent", whatsapp_ua)
+        .header("content-type", "application/json")
+        .body(r#"{"event":"$pageview"}"#)
+        .await
+        .assert_ok();
+    assert_eq!(http.recorded().len(), count_before_wa + 1);
+
+    // 5d. Long UAs (> 512 bytes) are truncated safely instead of being dropped entirely.
+    let long_ua = format!("Mozilla/5.0 ({}) Safari/605.1.15", "x".repeat(600));
+    assert!(long_ua.len() > 512);
+    app.post("/ingest/capture/")
+        .header("user-agent", &long_ua)
+        .header("content-type", "application/json")
+        .body(r#"{"event":"$pageview"}"#)
+        .await
+        .assert_ok();
+    let proxied_long_ua = http
+        .recorded()
+        .into_iter()
+        .last()
+        .expect("proxied long-ua capture call");
+    let forwarded_ua = proxied_long_ua
+        .0
+        .header("user-agent")
+        .expect("long UA should be truncated, not dropped");
+    assert_eq!(forwarded_ua.len(), 512);
+    assert!(forwarded_ua.starts_with("Mozilla/5.0 ("));
+
+    // 6. Explicit crawler / bot UAs (including padded long UAs) are dropped cleanly before upstream!
+    let padded_bot_ua = format!("{} Googlebot/2.1", "a".repeat(600));
     let count_before_bots = http.recorded().len();
     for bot_ua in [
         "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
         "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36",
         "Mozilla/5.0 (compatible; AhrefsBot/7.0; +http://ahrefs.com/robot/)",
         "curl/8.7.1",
+        padded_bot_ua.as_str(),
     ] {
         app.post("/ingest/capture/")
             .header("user-agent", bot_ua)
@@ -342,6 +437,64 @@ async fn web_cookie_extraction_flag_cache_isolation_errors_and_proxy_ip_work(
             .assert_header("x-posthog-proxy", "bot-filtered");
     }
     assert_eq!(http.recorded().len(), count_before_bots);
+
+    Ok(())
+}
+
+#[laravel::test(app = create_untrusted_proxy_app)]
+async fn proxy_ignores_forwarded_headers_by_default_and_caps_upstream_response(
+    app: Application,
+) -> laravel::Result<()> {
+    let oversized = vec![b'x'; MAX_PROXY_RESPONSE_BYTES + 1];
+    let http = client::fake()
+        .with(
+            "https://posthog.server.kitze.io/capture/",
+            client::response().status(200).json(json!({ "status": 1 })),
+        )
+        .with(
+            "https://posthog.server.kitze.io/static/huge.js",
+            client::response()
+                .status(200)
+                .header("content-type", "application/javascript")
+                .body(oversized),
+        )
+        .with(
+            "https://posthog.server.kitze.io/static/huge-header.js",
+            client::response()
+                .status(200)
+                .header("content-type", "application/javascript")
+                .header(
+                    "content-length",
+                    &(MAX_PROXY_RESPONSE_BYTES + 1).to_string(),
+                )
+                .body("small"),
+        );
+
+    // By default (POSTHOG_PROXY_TRUST_FORWARDED_HEADERS=false), spoofed forwarding headers are ignored.
+    app.post("/ingest/capture/")
+        .header("cf-connecting-ip", "198.51.100.77")
+        .header("true-client-ip", "198.51.100.88")
+        .header("x-forwarded-for", "203.0.113.42")
+        .header("x-real-ip", "203.0.113.99")
+        .header("content-type", "application/json")
+        .body(r#"{"event":"$pageview"}"#)
+        .await
+        .assert_ok();
+    let proxied = http
+        .recorded()
+        .into_iter()
+        .last()
+        .expect("proxied untrusted capture call");
+    assert_eq!(proxied.0.header("x-forwarded-for"), None);
+    assert_eq!(proxied.0.header("x-real-ip"), None);
+
+    // Oversized upstream bodies (streamed or via Content-Length) are rejected with 502.
+    app.get("/ingest/static/huge.js")
+        .await
+        .assert_status(502);
+    app.get("/ingest/static/huge-header.js")
+        .await
+        .assert_status(502);
 
     Ok(())
 }
