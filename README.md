@@ -201,7 +201,7 @@ Host\-agnostic PostHog integration for Laravel for Rust: server\-side capture/ba
 
 # laravel-rust-posthog
 
-Host-agnostic **PostHog** integration for **Laravel for Rust** (`laravel-rust >= 0.2.0`): works with US Cloud, EU Cloud, or self-hosted PostHog (e.g. `https://posthog.server.kitze.io`).
+Host-agnostic **PostHog** integration for **Laravel for Rust** (`laravel-rust >= 0.3.0`): works with US Cloud, EU Cloud, or self-hosted PostHog (e.g. `https://posthog.server.kitze.io`).
 
 ## Features
 
