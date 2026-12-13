@@ -236,6 +236,12 @@ impl PostHogConfig {
     }
 
     #[must_use]
+    pub fn effective_proxy_path(&self) -> String {
+        self.normalized_proxy_path()
+            .unwrap_or_else(|_| DEFAULT_POSTHOG_PROXY_PATH.to_owned())
+    }
+
+    #[must_use]
     pub fn normalized_person_profiles(&self) -> &'static str {
         if self.person_profiles.trim().eq_ignore_ascii_case("always") {
             "always"

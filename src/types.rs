@@ -68,6 +68,9 @@ impl CaptureEvent {
             .properties
             .entry("$groups".into())
             .or_insert_with(|| json!({}));
+        if !entry.is_object() {
+            *entry = json!({});
+        }
         if let Some(map) = entry.as_object_mut() {
             map.insert(group_type.into(), json!(group_key.into()));
         }
@@ -85,7 +88,7 @@ impl CaptureEvent {
 /// Response payload from `POST /decide/?v=3`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FeatureFlagsResponse {
-    #[serde(default, rename = "featureFlags")]
+    #[serde(rename = "featureFlags")]
     pub feature_flags: BTreeMap<String, Value>,
     #[serde(default, rename = "featureFlagPayloads")]
     pub feature_flag_payloads: BTreeMap<String, Value>,
@@ -174,4 +177,8 @@ pub enum PostHogError {
     #[error("PostHog HTTP request failed: {0}")]
     #[status(502)]
     Http(String),
+
+    #[error("PostHog reported an error while computing feature flag '{0}'")]
+    #[status(502)]
+    FlagEvaluation(String),
 }

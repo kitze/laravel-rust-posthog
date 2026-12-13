@@ -82,10 +82,7 @@ impl PostHogClient {
             return PostHogClientConfig::disabled(self.config.respect_consent);
         };
         let api_host = if self.config.proxy_enabled {
-            self.config
-                .normalized_proxy_path()
-                .ok()
-                .or_else(|| self.config.validated_host().ok())
+            Some(self.config.effective_proxy_path())
         } else {
             self.config.validated_host().ok()
         };
@@ -146,7 +143,7 @@ impl PostHogClient {
         let mut payload = json!({
             "api_key": api_key,
             "event": event.event,
-            "distinct_id": event.distinct_id,
+            "distinct_id": event.distinct_id.trim(),
             "properties": properties,
         });
         if let Some(ts) = &event.timestamp {
@@ -184,7 +181,7 @@ impl PostHogClient {
             .map(|e| {
                 let mut item = json!({
                     "event": e.event,
-                    "distinct_id": e.distinct_id,
+                    "distinct_id": e.distinct_id.trim(),
                     "properties": self.enrich_properties(&e.properties),
                 });
                 if let Some(ts) = &e.timestamp {
@@ -227,6 +224,9 @@ impl PostHogClient {
 
     /// Creates an alias linking `alias` to `distinct_id` (`$create_alias`).
     pub async fn alias(&self, distinct_id: &str, alias: &str) -> Result<(), PostHogError> {
+        if !self.config.enabled {
+            return Ok(());
+        }
         if alias.trim().is_empty() {
             return Err(PostHogError::InvalidRequest(
                 "`alias` must not be empty.".into(),
@@ -243,6 +243,9 @@ impl PostHogClient {
         group_key: &str,
         properties: BTreeMap<String, Value>,
     ) -> Result<(), PostHogError> {
+        if !self.config.enabled {
+            return Ok(());
+        }
         if group_type.trim().is_empty() || group_key.trim().is_empty() {
             return Err(PostHogError::InvalidRequest(
                 "`group_type` and `group_key` must not be empty.".into(),
@@ -279,7 +282,7 @@ impl PostHogClient {
                 }]),
             );
         for (k, v) in extra {
-            event.properties.insert(k, v);
+            event.properties.entry(k).or_insert(v);
         }
         self.capture(&event).await
     }
@@ -304,10 +307,14 @@ impl PostHogClient {
         let ttl = self.config.effective_flag_cache_ttl_secs();
         let cache_key = flags_cache_key(&host, api_key, distinct_id, &groups, &person_properties);
 
-        if ttl > 0
-            && let Ok(Some(cached)) = cache::get::<FeatureFlagsResponse>(&cache_key).await
-        {
-            return Ok(cached);
+        if ttl > 0 {
+            match cache::get::<FeatureFlagsResponse>(&cache_key).await {
+                Ok(Some(cached)) => return Ok(cached),
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(error = %err, "PostHog feature flag cache read failed");
+                }
+            }
         }
 
         let mut body = json!({
@@ -343,8 +350,11 @@ impl PostHogClient {
                 message: format!("Invalid PostHog /decide response: {err}"),
             })?;
 
-        if ttl > 0 && !parsed.errors_while_computing_flags {
-            let _ = cache::put(&cache_key, &parsed, Duration::from_secs(ttl)).await;
+        if ttl > 0
+            && !parsed.errors_while_computing_flags
+            && let Err(err) = cache::put(&cache_key, &parsed, Duration::from_secs(ttl)).await
+        {
+            tracing::warn!(error = %err, "PostHog feature flag cache write failed");
         }
         Ok(parsed)
     }
@@ -358,6 +368,9 @@ impl PostHogClient {
         let flags = self
             .evaluate_flags(distinct_id, BTreeMap::new(), BTreeMap::new())
             .await?;
+        if flags.errors_while_computing_flags && !flags.feature_flags.contains_key(flag_key) {
+            return Err(PostHogError::FlagEvaluation(flag_key.to_owned()));
+        }
         Ok(flags.is_enabled(flag_key))
     }
 

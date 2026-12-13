@@ -74,9 +74,11 @@ impl ServiceProvider for PostHogServiceProvider {
             });
         }
 
-        let prefix = cfg
-            .normalized_proxy_path()
-            .unwrap_or_else(|_| DEFAULT_POSTHOG_PROXY_PATH.to_owned());
+        if !cfg.enabled || !cfg.proxy_enabled {
+            return;
+        }
+
+        let prefix = cfg.effective_proxy_path();
         let wildcard = format!("{prefix}/{{*rest}}");
         app.routing().routes(move |route| {
             route

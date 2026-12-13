@@ -6,7 +6,7 @@ use laravel::prelude::Inject;
 use laravel::testing::prelude::*;
 use laravel_rust_posthog::proxy::{MAX_PROXY_RESPONSE_BYTES, is_bot_user_agent};
 use laravel_rust_posthog::{
-    CaptureEvent, PostHogClient, PostHogConfig, PostHogServiceProvider,
+    CaptureEvent, PostHogClient, PostHogConfig, PostHogError, PostHogServiceProvider,
     parse_device_id_from_cookie,
 };
 use serde_json::{Value, json};
@@ -74,11 +74,15 @@ fn config_redaction_url_validation_and_cookie_device_id_parsing() {
 
 #[laravel::test(app = create_disabled)]
 async fn disabled_posthog_noops_and_proxy_returns_404(app: Application) -> laravel::Result<()> {
+    let http = client::fake();
     let ph = app.resolve::<PostHogClient>().await;
     assert!(!ph.is_active());
     assert!(!ph.client_config(Some(true)).enabled);
     ph.capture(&CaptureEvent::new("signup", "user_1")).await?;
+    ph.alias("", "").await?;
+    ph.group_identify("", "", BTreeMap::new()).await?;
     assert!(!ph.is_feature_enabled("new_ui", "user_1").await?);
+    assert!(http.recorded().is_empty());
 
     app.post("/ingest/capture/")
         .body("{}")
@@ -496,5 +500,217 @@ async fn proxy_ignores_forwarded_headers_by_default_and_caps_upstream_response(
         .await
         .assert_status(502);
 
+    Ok(())
+}
+
+fn create_disabled_proxy_with_app_route() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(PostHogServiceProvider);
+        })
+        .with_routing(|routing, _| {
+            routing.web(|route| {
+                route.get("/ingest/{*rest}", async || -> Response {
+                    Response::new("app-owned-ingest")
+                });
+            });
+        })
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("POSTHOG_ENABLED", "true"),
+            ("POSTHOG_API_KEY", "phc_test_kitze_key"),
+            ("POSTHOG_HOST", "https://posthog.server.kitze.io"),
+            ("POSTHOG_PROXY_ENABLED", "false"),
+        ])
+        .create()
+}
+
+fn create_invalid_proxy_path_app() -> Application {
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_providers(|providers| {
+            providers.add(PostHogServiceProvider);
+        })
+        .with_envs([
+            ("CACHE_STORE", "memory"),
+            ("POSTHOG_ENABLED", "true"),
+            ("POSTHOG_API_KEY", "phc_test_kitze_key"),
+            ("POSTHOG_HOST", "https://posthog.server.kitze.io"),
+            ("POSTHOG_PROXY_ENABLED", "true"),
+            ("POSTHOG_PROXY_PATH", "analytics"),
+        ])
+        .create()
+}
+
+#[laravel::test(app = create_disabled_proxy_with_app_route)]
+async fn disabled_proxy_does_not_claim_app_routes(app: Application) -> laravel::Result<()> {
+    let resp = app.get("/ingest/custom").await;
+    resp.assert_ok();
+    assert_eq!(resp.text(), "app-owned-ingest");
+    Ok(())
+}
+
+#[laravel::test(app = create_invalid_proxy_path_app)]
+async fn invalid_proxy_path_falls_back_consistently_in_server_and_client_config(
+    app: Application,
+) -> laravel::Result<()> {
+    let _http = client::fake().with(
+        "https://posthog.server.kitze.io/capture/",
+        client::response().status(200).json(json!({ "status": 1 })),
+    );
+
+    let ph = app.resolve::<PostHogClient>().await;
+    let client_cfg = ph.client_config(Some(true));
+    assert_eq!(client_cfg.api_host.as_deref(), Some("/ingest"));
+
+    app.post("/ingest/capture/")
+        .header("content-type", "application/json")
+        .body(r#"{"event":"$pageview"}"#)
+        .await
+        .assert_ok();
+
+    let mut custom_cfg = PostHogConfig::new("phc_test", "https://posthog.server.kitze.io");
+    custom_cfg.proxy_enabled = true;
+    custom_cfg.proxy_path = "/analytics/".into();
+    assert_eq!(
+        PostHogClient::new(custom_cfg)
+            .client_config(Some(true))
+            .api_host
+            .as_deref(),
+        Some("/analytics")
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = create_self_hosted)]
+async fn malformed_flags_flag_errors_trimmed_ids_exception_extra_and_groups(
+    app: Application,
+) -> laravel::Result<()> {
+    let http = client::fake()
+        .with(
+            "https://posthog.server.kitze.io/decide/?v=3",
+            client::sequence()
+                .push(client::response().status(200).json(json!({})))
+                .push(client::response().status(200).json(json!({
+                    "featureFlags": { "rollout": true },
+                    "errorsWhileComputingFlags": false
+                })))
+                .push(client::response().status(200).json(json!({
+                    "featureFlags": { "known_false": false },
+                    "errorsWhileComputingFlags": true
+                })))
+                .push(client::response().status(200).json(json!({
+                    "featureFlags": { "missing_during_err": true },
+                    "errorsWhileComputingFlags": false
+                }))),
+        )
+        .with(
+            "https://posthog.server.kitze.io/capture/",
+            client::response().status(200).json(json!({ "status": 1 })),
+        )
+        .with(
+            "https://posthog.server.kitze.io/batch/",
+            client::response().status(200).json(json!({ "status": 1 })),
+        );
+
+    let ph = app.resolve::<PostHogClient>().await;
+
+    // 1. Malformed `{}` response without `featureFlags` errors and is NOT cached.
+    let err = ph
+        .is_feature_enabled("rollout", "user_malformed")
+        .await
+        .expect_err("missing featureFlags must fail");
+    assert!(matches!(err, PostHogError::Api { .. }));
+    assert!(ph.is_feature_enabled("rollout", "user_malformed").await?);
+
+    // 2. `errorsWhileComputingFlags: true` errors when requested flag is absent,
+    //    but still returns an explicitly present flag, and recovers on retry.
+    let eval_err = ph
+        .is_feature_enabled("missing_during_err", "user_flag_err")
+        .await
+        .expect_err("absent flag during compute error must fail");
+    assert!(matches!(
+        eval_err,
+        PostHogError::FlagEvaluation(ref key) if key == "missing_during_err"
+    ));
+    assert!(ph.is_feature_enabled("missing_during_err", "user_flag_err").await?);
+
+    // Explicitly returned `false` with `errorsWhileComputingFlags: true` is returned as Ok(false).
+    let _http2 = client::fake().with(
+        "https://posthog.server.kitze.io/decide/?v=3",
+        client::response().status(200).json(json!({
+            "featureFlags": { "known_false": false },
+            "errorsWhileComputingFlags": true
+        })),
+    );
+    assert!(!ph.is_feature_enabled("known_false", "user_partial_ok").await?);
+
+    // 3. Distinct IDs are consistently trimmed across capture, batch, identify, and decide.
+    let http3 = client::fake()
+        .with(
+            "https://posthog.server.kitze.io/capture/",
+            client::response().status(200).json(json!({ "status": 1 })),
+        )
+        .with(
+            "https://posthog.server.kitze.io/batch/",
+            client::response().status(200).json(json!({ "status": 1 })),
+        )
+        .with(
+            "https://posthog.server.kitze.io/decide/?v=3",
+            client::response().status(200).json(json!({
+                "featureFlags": { "a": true }
+            })),
+        );
+
+    ph.capture(&CaptureEvent::new("ev1", "  user_42  ")).await?;
+    ph.capture_batch(&[CaptureEvent::new("ev2", "  user_42  ")])
+        .await?;
+    ph.identify("  user_42  ", None, BTreeMap::new(), BTreeMap::new())
+        .await?;
+    let _ = ph
+        .evaluate_flags("  user_42  ", BTreeMap::new(), BTreeMap::new())
+        .await?;
+
+    let mut extra = BTreeMap::new();
+    extra.insert("$exception_type".into(), json!("OverwrittenType"));
+    extra.insert("$exception_message".into(), json!("OverwrittenMsg"));
+    extra.insert("$exception_list".into(), json!("bad"));
+    extra.insert("route".into(), json!("/checkout"));
+    ph.capture_exception("  user_42  ", "RealType", "RealMsg", extra)
+        .await?;
+
+    let recorded = http3.recorded();
+    let cap_body: Value = serde_json::from_slice(recorded[0].0.body()).unwrap();
+    assert_eq!(cap_body["distinct_id"], "user_42");
+    let batch_body: Value = serde_json::from_slice(recorded[1].0.body()).unwrap();
+    assert_eq!(batch_body["batch"][0]["distinct_id"], "user_42");
+    let id_body: Value = serde_json::from_slice(recorded[2].0.body()).unwrap();
+    assert_eq!(id_body["distinct_id"], "user_42");
+    let decide_body: Value = serde_json::from_slice(recorded[3].0.body()).unwrap();
+    assert_eq!(decide_body["distinct_id"], "user_42");
+    let exc_body: Value = serde_json::from_slice(recorded[4].0.body()).unwrap();
+    assert_eq!(exc_body["distinct_id"], "user_42");
+    assert_eq!(exc_body["properties"]["$exception_type"], "RealType");
+    assert_eq!(exc_body["properties"]["$exception_message"], "RealMsg");
+    assert!(exc_body["properties"]["$exception_list"].is_array());
+    assert_eq!(exc_body["properties"]["route"], "/checkout");
+
+    // 4. `CaptureEvent::group()` normalizes incompatible pre-existing `$groups` values.
+    let ev_null = CaptureEvent::new("checkout", "u1")
+        .prop("$groups", Value::Null)
+        .group("workspace", "ws_7");
+    assert_eq!(ev_null.properties["$groups"], json!({ "workspace": "ws_7" }));
+
+    let ev_existing = CaptureEvent::new("checkout", "u1")
+        .group("org", "org_1")
+        .group("workspace", "ws_7");
+    assert_eq!(
+        ev_existing.properties["$groups"],
+        json!({ "org": "org_1", "workspace": "ws_7" })
+    );
+
+    let _ = http;
     Ok(())
 }
